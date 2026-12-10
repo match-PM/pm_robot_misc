@@ -16,6 +16,9 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 from std_msgs.msg import Float64
 
+from active_alignment_interfaces.msg import (
+    Float64Stamped as ActiveAlignmentFloat64Stamped,
+)
 from pm_skills_interfaces.msg import Float64Stamped
 
 
@@ -32,6 +35,7 @@ WINDOW_HEIGHT = 260
 BACKGROUND_COLOR = (24, 28, 36)
 TEXT_COLOR = (245, 248, 252)
 VIDEO_CODEC = 'mp4v'
+DEFAULT_RECORD_CAMERA = True
 DEFAULT_CAMERA_VIDEO_FPS = 30.0
 ROI_CENTER_X_PERCENT = 0.0
 ROI_CENTER_Y_PERCENT = 0.0
@@ -39,9 +43,13 @@ ROI_HEIGHT_PERCENT = 30.0
 ROI_WIDTH_PERCENT = 30.0
 
 
-def create_stamped_power_message(value, stamp):
-    """Create a stamped power message using the supplied ROS timestamp."""
-    message = Float64Stamped()
+def create_stamped_power_message(value, stamp, message_type=Float64Stamped):
+    """Create a stamped power message using the supplied ROS timestamp.
+
+    Both supported Float64Stamped interfaces share the same fields, so the
+    concrete message class is selected by ``message_type``.
+    """
+    message = message_type()
     message.header.stamp = stamp
     message.header.frame_id = 'thorlabs_pm100usb'
     message.data = float(value)
@@ -199,7 +207,12 @@ class PowerMeterSignalNode(Node):
         super().__init__('pm_impt_chip_laser_signal_powermeter')
         self.declare_parameter('input_topic', DEFAULT_INPUT_TOPIC)
         self.declare_parameter('camera_topic', DEFAULT_CAMERA_TOPIC)
+        self.declare_parameter('record_camera', DEFAULT_RECORD_CAMERA)
         self.declare_parameter('output_topic', 'float_alignment')
+        self.declare_parameter(
+            'active_alignment_output_topic',
+            'float_alignment_aa',
+        )
         self.declare_parameter('output_directory', DEFAULT_OUTPUT_DIRECTORY)
         self.declare_parameter(
             'camera_video_fps',
@@ -212,7 +225,11 @@ class PowerMeterSignalNode(Node):
 
         input_topic = self.get_parameter('input_topic').value
         camera_topic = self.get_parameter('camera_topic').value
+        self.record_camera = bool(self.get_parameter('record_camera').value)
         output_topic_name = self.get_parameter('output_topic').value
+        aa_output_topic_name = self.get_parameter(
+            'active_alignment_output_topic'
+        ).value
         self.camera_video_fps = self.get_parameter('camera_video_fps').value
         if self.camera_video_fps <= 0.0:
             raise ValueError('camera_video_fps must be positive')
@@ -224,11 +241,23 @@ class PowerMeterSignalNode(Node):
             self.get_parameter('output_directory').value
         )
         self.output_topic = f'{self.get_name()}/{output_topic_name}'
+        self.aa_output_topic = f'{self.get_name()}/{aa_output_topic_name}'
 
+        # The same signal is offered with both Float64Stamped interfaces,
+        # because ROS 2 only connects endpoints with identical type names.
         self.publisher = self.create_publisher(
             Float64Stamped,
             self.output_topic,
             10,
+        )
+        self.aa_publisher = self.create_publisher(
+            ActiveAlignmentFloat64Stamped,
+            self.aa_output_topic,
+            10,
+        )
+        self.publishers_by_type = (
+            (self.publisher, Float64Stamped),
+            (self.aa_publisher, ActiveAlignmentFloat64Stamped),
         )
         self.subscription = self.create_subscription(
             Float64,
@@ -236,12 +265,14 @@ class PowerMeterSignalNode(Node):
             self.power_callback,
             10,
         )
-        self.camera_subscription = self.create_subscription(
-            Image,
-            camera_topic,
-            self.camera_callback,
-            qos_profile_sensor_data,
-        )
+        self.camera_subscription = None
+        if self.record_camera:
+            self.camera_subscription = self.create_subscription(
+                Image,
+                camera_topic,
+                self.camera_callback,
+                qos_profile_sensor_data,
+            )
         self.monitor_timer = self.create_timer(
             0.2,
             self.monitor_output_subscriptions,
@@ -267,9 +298,21 @@ class PowerMeterSignalNode(Node):
         self.window_thread = None
 
         self.get_logger().info(f'Subscribed to power topic: {input_topic}')
-        self.get_logger().info(f'Subscribed to camera topic: {camera_topic}')
+        if self.record_camera:
+            self.get_logger().info(
+                f'Subscribed to camera topic: {camera_topic}'
+            )
+        else:
+            self.get_logger().info(
+                'Camera recording disabled (record_camera=false).'
+            )
         self.get_logger().info(
-            f'Publishing timestamped power on: {self.output_topic}'
+            f'Publishing timestamped power on: {self.output_topic} '
+            '(pm_skills_interfaces/Float64Stamped)'
+        )
+        self.get_logger().info(
+            f'Publishing timestamped power on: {self.aa_output_topic} '
+            '(active_alignment_interfaces/Float64Stamped)'
         )
 
     def power_callback(self, source_message):
@@ -281,11 +324,15 @@ class PowerMeterSignalNode(Node):
             return
 
         receipt_time = self.get_clock().now()
-        stamped_message = create_stamped_power_message(
-            value,
-            receipt_time.to_msg(),
-        )
-        self.publisher.publish(stamped_message)
+        receipt_stamp = receipt_time.to_msg()
+        for publisher, message_type in self.publishers_by_type:
+            publisher.publish(
+                create_stamped_power_message(
+                    value,
+                    receipt_stamp,
+                    message_type,
+                )
+            )
 
         ros_time_ns = receipt_time.nanoseconds
         computer_time_ns = time_ns()
@@ -373,7 +420,10 @@ class PowerMeterSignalNode(Node):
             )
 
     def monitor_output_subscriptions(self):
-        has_subscribers = self.publisher.get_subscription_count() > 0
+        has_subscribers = any(
+            publisher.get_subscription_count() > 0
+            for publisher, _ in self.publishers_by_type
+        )
         if has_subscribers and not self.recording:
             self.start_recording()
         elif not has_subscribers and self.recording:
@@ -396,7 +446,8 @@ class PowerMeterSignalNode(Node):
             self.maximum_power_camera_distance_ns = None
             self.recording = True
         self.get_logger().info(
-            f'Subscriber detected on {self.output_topic}; '
+            f'Subscriber detected on {self.output_topic} or '
+            f'{self.aa_output_topic}; '
             'starting power recording.'
         )
         self.window_stop_event.clear()
@@ -447,7 +498,7 @@ class PowerMeterSignalNode(Node):
                 self.get_logger().error(
                     f'Could not save camera timestamps: {error}'
                 )
-        else:
+        elif self.record_camera:
             self.get_logger().warning(
                 'Recording stopped before a camera image was received.'
             )
