@@ -139,14 +139,31 @@ class RecordingSession:
                 timestamps_path=self.temp_path / f"{stem}_timestamps.csv",
             )
 
-    def start(self) -> None:
-        """Create subscriptions and start accepting frames."""
-        qos = QoSProfile(
+    def _subscription_qos(self, topic: str) -> QoSProfile:
+        """Reliable QoS when every publisher is reliable, otherwise best effort.
+
+        Large images are split into many network fragments. A best-effort
+        subscription drops the whole frame when one fragment is lost, so a
+        reliable subscription is used whenever the publishers allow it. A
+        reliable subscription would not connect to a best-effort publisher.
+        """
+        publishers = self.node.get_publishers_info_by_topic(topic)
+        reliable = all(
+            info.qos_profile.reliability == ReliabilityPolicy.RELIABLE
+            for info in publishers
+        )
+        return QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
             depth=10,
-            reliability=ReliabilityPolicy.BEST_EFFORT,
+            reliability=(
+                ReliabilityPolicy.RELIABLE if reliable
+                else ReliabilityPolicy.BEST_EFFORT
+            ),
             durability=DurabilityPolicy.VOLATILE,
         )
+
+    def start(self) -> None:
+        """Create subscriptions and start accepting frames."""
         with self.lock:
             self.started_system_ns = time.time_ns()
             self.started_ros_ns = self.node.get_clock().now().nanoseconds
@@ -175,7 +192,7 @@ class RecordingSession:
                     lambda message, topic=stream.topic: self._on_image(
                         topic, message
                     ),
-                    qos,
+                    self._subscription_qos(stream.topic),
                     callback_group=self.callback_group,
                 )
         except Exception:

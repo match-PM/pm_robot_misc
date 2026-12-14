@@ -3,10 +3,10 @@ import numpy as np
 import pytest
 
 from pm_impt_chip_laser_signal.pm_impt_chip_laser_signal import (
-    apply_white_pixel_distance_penalty,
+    apply_center_distance_penalty,
+    calculate_center_distance_penalty,
     calculate_evaluation_value,
     calculate_temporal_median,
-    calculate_white_pixel_distance_penalty,
     create_alignment_messages,
     evaluate_best_circle,
     get_header_stamp_ns,
@@ -110,46 +110,58 @@ def test_evaluation_image_contains_only_best_circle():
     assert np.count_nonzero(selected_image) > 900
 
 
-def test_white_pixels_far_from_full_image_center_receive_larger_penalty():
+def test_center_penalty_is_zero_at_center_and_grows_to_roi_edge():
+    handler = RoiCoordinateHandler((101, 101), roi_offset=(30, 30))
     centered = np.zeros((40, 40), dtype=np.uint8)
-    far_from_center = np.zeros((40, 40), dtype=np.uint8)
-    centered[15:25, 15:25] = 255
-    far_from_center[0:10, 0:10] = 255
-    handler = RoiCoordinateHandler((100, 100), roi_offset=(30, 30))
+    cv2.circle(centered, (20, 20), 4, 255, thickness=cv2.FILLED)
+    at_edge = np.zeros((40, 40), dtype=np.uint8)
+    cv2.circle(at_edge, (38, 20), 1, 255, thickness=cv2.FILLED)
 
-    centered_penalty = calculate_white_pixel_distance_penalty(
-        centered,
-        handler,
-    )
-    far_penalty = calculate_white_pixel_distance_penalty(
-        far_from_center,
-        handler,
-    )
-
-    assert far_penalty > centered_penalty
-    assert apply_white_pixel_distance_penalty(
-        80.0,
-        far_from_center,
-        handler,
-    ) < apply_white_pixel_distance_penalty(
-        80.0,
-        centered,
-        handler,
-    )
+    assert calculate_center_distance_penalty(
+        centered, handler) == pytest.approx(0.0, abs=1e-3)
+    # 18 px from the center with a 20 px ROI half-width.
+    assert calculate_center_distance_penalty(
+        at_edge, handler) == pytest.approx((18 / 20) ** 2)
+    assert apply_center_distance_penalty(
+        80.0, at_edge, handler) == pytest.approx(80.0 * (1 - (18 / 20) ** 2))
 
 
-def test_white_pixel_penalty_uses_roi_offset():
-    white_pixels = np.full((10, 10), 255, dtype=np.uint8)
-    centered_roi = RoiCoordinateHandler((100, 100), roi_offset=(45, 45))
-    corner_roi = RoiCoordinateHandler((100, 100), roi_offset=(0, 0))
+def test_center_penalty_scales_with_roi_size():
+    # Same pixel offset from the image center, smaller ROI -> larger penalty.
+    spot = np.zeros((40, 40), dtype=np.uint8)
+    cv2.circle(spot, (30, 20), 3, 255, thickness=cv2.FILLED)
+    small_roi = RoiCoordinateHandler((101, 101), roi_offset=(30, 30))
+    large_spot = np.zeros((80, 80), dtype=np.uint8)
+    cv2.circle(large_spot, (50, 40), 3, 255, thickness=cv2.FILLED)
+    large_roi = RoiCoordinateHandler((101, 101), roi_offset=(10, 10))
 
-    assert calculate_white_pixel_distance_penalty(
-        white_pixels,
-        corner_roi,
-    ) > calculate_white_pixel_distance_penalty(
-        white_pixels,
-        centered_roi,
-    )
+    small = calculate_center_distance_penalty(spot, small_roi)
+    large = calculate_center_distance_penalty(large_spot, large_roi)
+    assert small == pytest.approx(0.25, abs=0.01)
+    assert large == pytest.approx(small / 4, abs=0.01)
+
+
+def test_center_penalty_ignores_unselected_blobs():
+    image = np.zeros((40, 40), dtype=np.uint8)
+    cv2.circle(image, (20, 20), 8, 255, thickness=cv2.FILLED)
+    cv2.circle(image, (2, 2), 1, 255, thickness=cv2.FILLED)
+    handler = RoiCoordinateHandler((101, 101), roi_offset=(30, 30))
+
+    _, selected_image = evaluate_best_circle(image)
+
+    assert calculate_center_distance_penalty(
+        selected_image, handler) == pytest.approx(0.0, abs=1e-3)
+
+
+def test_center_penalty_uses_roi_offset():
+    spot = np.zeros((11, 11), dtype=np.uint8)
+    cv2.circle(spot, (5, 5), 2, 255, thickness=cv2.FILLED)
+    centered_roi = RoiCoordinateHandler((101, 101), roi_offset=(45, 45))
+    corner_roi = RoiCoordinateHandler((101, 101), roi_offset=(0, 0))
+
+    assert calculate_center_distance_penalty(spot, corner_roi) == 1.0
+    assert calculate_center_distance_penalty(
+        spot, centered_roi) < 0.01
 
 
 def test_dashboard_contains_both_images_and_dynamic_scale():

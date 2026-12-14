@@ -12,7 +12,7 @@ import numpy as np
 import rclpy
 from cv_bridge import CvBridge
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import Float64
 
@@ -267,11 +267,17 @@ class PowerMeterSignalNode(Node):
         )
         self.camera_subscription = None
         if self.record_camera:
+            # Reliable: best effort drops a whole large image whenever one of
+            # its network fragments is lost. The pylon camera publishes reliably.
             self.camera_subscription = self.create_subscription(
                 Image,
                 camera_topic,
                 self.camera_callback,
-                qos_profile_sensor_data,
+                QoSProfile(
+                    history=HistoryPolicy.KEEP_LAST,
+                    depth=10,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                ),
             )
         self.monitor_timer = self.create_timer(
             0.2,

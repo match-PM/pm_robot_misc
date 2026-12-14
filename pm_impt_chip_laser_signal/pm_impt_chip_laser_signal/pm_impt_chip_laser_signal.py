@@ -58,6 +58,8 @@ CIRCULARITY_SCORE_EXPONENT = 2.0
 CIRCLE_FILL_SCORE_EXPONENT = 2.0
 MAX_CIRCLE_SCORE = 100.0
 USE_TEMPORAL_MEDIAN_FILTER = False
+# 2.0: gentle near the center, full penalty at the ROI edge. 1.0 is linear.
+CENTER_PENALTY_EXPONENT = 2.0
 STREAM_EVALUATION_MIN = 0.0
 
 
@@ -182,60 +184,64 @@ def calculate_evaluation_value(binary_image):
     return evaluation_value
 
 
-def calculate_white_pixel_distance_penalty(
-    binary_image,
+def calculate_center_distance_penalty(
+    selected_image,
     image_processing_handler,
 ):
     """
-    Return a 0..1 penalty for white pixels far from the image center.
+    Return a 0..1 penalty for the selected circle being off the image center.
 
-    Distances are evaluated in coordinates of the initial camera image.  This
-    is important because ``binary_image`` may contain only an ROI.  Squaring
-    the normalized distance gives pixels near the center little influence,
-    while pixels near the outer image boundary contribute a strong penalty.
+    Only the centroid of the selected contour is used, so stray blobs elsewhere
+    in the ROI do not affect the penalty.  The offset from the center of the
+    initial camera image is normalized per axis to the ROI half-width and
+    half-height: 0 at the center, 1 at the ROI edge (and clipped beyond it).
+    The penalty is that normalized distance raised to
+    ``CENTER_PENALTY_EXPONENT``.
     """
-    if binary_image.ndim != 2:
+    if selected_image.ndim != 2:
         raise ValueError(
             f'Expected a single-channel binary image, got '
-            f'shape {binary_image.shape}'
+            f'shape {selected_image.shape}'
         )
 
-    white_y_roi, white_x_roi = np.nonzero(binary_image)
-    if white_x_roi.size == 0:
+    moments = cv2.moments(selected_image, binaryImage=True)
+    if moments['m00'] <= 0:
         return 0.0
+    centroid_x_roi = moments['m10'] / moments['m00']
+    centroid_y_roi = moments['m01'] / moments['m00']
 
-    white_x_image, white_y_image = (
+    centroid_x_image, centroid_y_image = (
         image_processing_handler.CS_Conv_ROI_Pix_TO_Img_Pix(
-            white_x_roi,
-            white_y_roi,
+            centroid_x_roi,
+            centroid_y_roi,
         )
     )
-    image_width = image_processing_handler.img_width
-    image_height = image_processing_handler.img_height
-    center_x = (image_width - 1) / 2.0
-    center_y = (image_height - 1) / 2.0
-    maximum_squared_distance = center_x ** 2 + center_y ** 2
-    if maximum_squared_distance <= 0:
+    center_x = (image_processing_handler.img_width - 1) / 2.0
+    center_y = (image_processing_handler.img_height - 1) / 2.0
+    roi_height, roi_width = selected_image.shape
+    half_width = roi_width / 2.0
+    half_height = roi_height / 2.0
+    if half_width <= 0 or half_height <= 0:
         return 0.0
 
-    squared_distances = (
-        (white_x_image - center_x) ** 2
-        + (white_y_image - center_y) ** 2
+    normalized_distance = np.hypot(
+        (centroid_x_image - center_x) / half_width,
+        (centroid_y_image - center_y) / half_height,
     )
     return float(np.clip(
-        np.mean(squared_distances / maximum_squared_distance),
+        normalized_distance ** CENTER_PENALTY_EXPONENT,
         0.0,
         1.0,
     ))
 
 
-def apply_white_pixel_distance_penalty(
+def apply_center_distance_penalty(
     evaluation_value,
-    binary_image,
+    selected_image,
     image_processing_handler,
 ):
-    penalty = calculate_white_pixel_distance_penalty(
-        binary_image,
+    penalty = calculate_center_distance_penalty(
+        selected_image,
         image_processing_handler,
     )
     return evaluation_value * (1.0 - penalty)
@@ -665,9 +671,9 @@ class MinimalPublisher(Node):
             raw_evaluation_value, selected_image = evaluate_best_circle(
                 binary_image
             )
-            raw_evaluation_value = apply_white_pixel_distance_penalty(
+            raw_evaluation_value = apply_center_distance_penalty(
                 raw_evaluation_value,
-                binary_image,
+                selected_image,
                 self.image_processing_handler,
             )
             if self.use_temporal_median_filter:
